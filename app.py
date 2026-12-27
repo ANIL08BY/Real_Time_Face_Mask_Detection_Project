@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from PIL import Image
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, list_repo_files
 from tensorflow.keras.models import load_model
 
 # Sayfa temel yapılandırması
@@ -21,11 +21,30 @@ LOCAL_MODEL_DIR = "saved_models_face_mask"
 
 
 def resolve_artifact_path(filename):
-    """Dosya yerelde mevcutsa yerel yolu, değilse Hugging Face Hub üzerinden indirilen yolu döndürür."""
+    """Önce yerel klasöre, ardından Hugging Face alt klasörüne, son olarak kök dizin ve tüm depo ağacına bakar."""
     local_candidate = os.path.join(LOCAL_MODEL_DIR, filename)
     if os.path.exists(local_candidate):
         return local_candidate
-    return hf_hub_download(repo_id=HF_REPO_ID, filename=filename)
+
+    # 1. Klasör olarak sürükle-bırak yüklemelerinde oluşan alt klasör yolu (örn. saved_models_face_mask/dosya)
+    try:
+        return hf_hub_download(repo_id=HF_REPO_ID, filename=f"{LOCAL_MODEL_DIR}/{filename}")
+    except Exception:
+        pass
+
+    # 2. Doğrudan kök dizin yolu
+    try:
+        return hf_hub_download(repo_id=HF_REPO_ID, filename=filename)
+    except Exception:
+        pass
+
+    # 3. Farklı isimli veya iç içe alt klasör varsa depo dosya listesini tarayarak bul
+    repo_files = list_repo_files(repo_id=HF_REPO_ID)
+    for rfile in repo_files:
+        if rfile == filename or rfile.endswith(f"/{filename}"):
+            return hf_hub_download(repo_id=HF_REPO_ID, filename=rfile)
+
+    return hf_hub_download(repo_id=HF_REPO_ID, filename=f"{LOCAL_MODEL_DIR}/{filename}")
 
 
 @st.cache_resource(show_spinner="Model ve meta veriler Hugging Face Hub üzerinden yükleniyor...")
