@@ -1,0 +1,39 @@
+# Python önbellek ve derlenmiş dosyalar
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Jupyter Notebook kontrol noktaları
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/*
+
+# Sanal ortamlar (Virtual Environments)
+.venv/
+venv/
+env/
+ENV/
+
+# Ortam değişkenleri ve gizli anahtarlar
+.env
+.streamlit/secrets.toml
+
+# Hugging Face üzerinden çekilen yerel model ağırlıkları ve eğitim çıktıları
+saved_models_face_mask/
+saved_models_number_plate/
+saved_models_hand_gesture/
+runs/
+yolo_plate_dataset/
+*.keras
+*.h5
+*.pt
+*.joblib
+*.pkl
+*.zip
+cropped_plate_*.jpg
+
+# İşletim sistemi ve IDE dosyaları
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
