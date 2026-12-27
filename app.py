@@ -1,4 +1,5 @@
 import os
+import urllib.request
 import cv2
 import joblib
 import numpy as np
@@ -18,6 +19,14 @@ st.set_page_config(
 # Hugging Face Model Hub depo kimliği
 HF_REPO_ID = "Anl08By/Real_Time_Face_Mask_Detection_Project"
 LOCAL_MODEL_DIR = "saved_models_face_mask"
+YUNET_ONNX_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/"
+    "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
+HAAR_FACE_XML_URL = (
+    "https://raw.githubusercontent.com/opencv/opencv/4.x/"
+    "data/haarcascades/haarcascade_frontalface_default.xml"
+)
 
 
 def resolve_artifact_path(filename):
@@ -26,7 +35,7 @@ def resolve_artifact_path(filename):
     if os.path.exists(local_candidate):
         return local_candidate
 
-    # 1. Klasör olarak sürükle-bırak yüklemelerinde oluşan alt klasör yolu (örn. saved_models_face_mask/dosya)
+    # 1. Klasör olarak sürükle-bırak yüklemelerinde oluşan alt klasör yolu
     try:
         return hf_hub_download(repo_id=HF_REPO_ID, filename=f"{LOCAL_MODEL_DIR}/{filename}")
     except Exception:
@@ -47,10 +56,77 @@ def resolve_artifact_path(filename):
     return hf_hub_download(repo_id=HF_REPO_ID, filename=f"{LOCAL_MODEL_DIR}/{filename}")
 
 
+def load_face_detector_backend():
+    """OpenCV 4.x Haar Cascade veya OpenCV 5.x YuNet yüz algılayıcısını sürümden bağımsız yükler."""
+    # 1. OpenCV 4.x: CascadeClassifier mevcutsa yerleşik veya indirilen XML ile yükle
+    if hasattr(cv2, "CascadeClassifier"):
+        xml_path = ""
+        if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+            candidate = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            if os.path.exists(candidate):
+                xml_path = candidate
+        if not xml_path:
+            xml_path = "/tmp/haarcascade_frontalface_default.xml"
+            if not os.path.exists(xml_path):
+                try:
+                    urllib.request.urlretrieve(HAAR_FACE_XML_URL, xml_path)
+                except Exception:
+                    xml_path = ""
+        if xml_path and os.path.exists(xml_path):
+            cascade = cv2.CascadeClassifier(xml_path)
+            if not cascade.empty():
+                return ("haar", cascade)
+
+    # 2. OpenCV 5.x / Yedek: Yerleşik DNN tabanlı FaceDetectorYN (YuNet ONNX) kullan
+    if hasattr(cv2, "FaceDetectorYN"):
+        onnx_path = "/tmp/face_detection_yunet_2023mar.onnx"
+        if not os.path.exists(onnx_path):
+            try:
+                urllib.request.urlretrieve(YUNET_ONNX_URL, onnx_path)
+            except Exception:
+                return ("full_frame", None)
+        if os.path.exists(onnx_path):
+            return ("yunet", onnx_path)
+
+    return ("full_frame", None)
+
+
+def detect_face_boxes(image_rgb, detector_info, min_neighbors):
+    """Aktif yüz algılama motorunu (Haar veya YuNet) kullanarak (x, y, w, h) kutularını döndürür."""
+    backend_type, backend_obj = detector_info
+    img_h, img_w = image_rgb.shape[:2]
+
+    if backend_type == "haar" and backend_obj is not None:
+        gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+        detected = backend_obj.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=min_neighbors,
+            minSize=(50, 50)
+        )
+        return [(int(x), int(y), int(w), int(h)) for (x, y, w, h) in detected]
+
+    if backend_type == "yunet" and backend_obj is not None:
+        image_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+        score_thresh = min(0.85, max(0.45, 0.35 + (min_neighbors * 0.06)))
+        detector = cv2.FaceDetectorYN.create(backend_obj, "", (img_w, img_h), score_thresh, 0.3, 5000)
+        _, faces = detector.detect(image_bgr)
+        boxes = []
+        if faces is not None:
+            for f in faces:
+                x, y, w, h = int(max(0, f[0])), int(max(0, f[1])), int(f[2]), int(f[3])
+                w = min(w, img_w - x)
+                h = min(h, img_h - y)
+                if w >= 40 and h >= 40:
+                    boxes.append((x, y, w, h))
+        return boxes
+
+    return []
+
+
 @st.cache_resource(show_spinner="Model ve meta veriler Hugging Face Hub üzerinden yükleniyor...")
 def load_mask_pipeline(model_choice):
-    """Seçilen derin öğrenme modelini, sınıf sözlüğünü ve Haar Cascade yüz algılayıcısını yükler."""
-    # Varsayılan sınıf ve boyut meta verileri (meta veri dosyası okunamazsa yedek)
+    """Seçilen derin öğrenme modelini, sınıf sözlüğünü ve yüz algılayıcı motoru yükler."""
     default_meta = {
         "idx_to_class": {0: "with_mask", 1: "without_mask"},
         "cnn_input_size": (128, 128),
@@ -73,7 +149,6 @@ def load_mask_pipeline(model_choice):
         fallback_file = "face_mask_cnn.h5"
         input_size = tuple(metadata.get("cnn_input_size", (128, 128)))
 
-    # Önce .keras formatını dene, ortam sürüm farkı olursa .h5 yedeğine geç
     try:
         model_path = resolve_artifact_path(primary_file)
         keras_model = load_model(model_path, compile=False)
@@ -81,11 +156,8 @@ def load_mask_pipeline(model_choice):
         model_path = resolve_artifact_path(fallback_file)
         keras_model = load_model(model_path, compile=False)
 
-    # OpenCV yerleşik Haar Cascade ön yüz algılayıcısını yükle
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(cascade_path)
-
-    return keras_model, metadata, input_size, face_cascade
+    detector_info = load_face_detector_backend()
+    return keras_model, metadata, input_size, detector_info
 
 
 def classify_face_rgb(face_rgb, model, input_size, idx_to_class, mask_threshold):
@@ -93,7 +165,6 @@ def classify_face_rgb(face_rgb, model, input_size, idx_to_class, mask_threshold)
     resized = cv2.resize(face_rgb, input_size).astype(np.float32) / 255.0
     batch = np.expand_dims(resized, axis=0)
 
-    # Sigmoid çıkışı 1 indeksli sınıfın (alfabetik sırada genellikle 'without_mask') olasılığını verir
     prob_idx_1 = float(model.predict(batch, verbose=0)[0][0])
     class_1_name = idx_to_class.get(1, "without_mask")
 
@@ -110,25 +181,16 @@ def classify_face_rgb(face_rgb, model, input_size, idx_to_class, mask_threshold)
     return is_masked, confidence, prob_with_mask, status_label, short_label
 
 
-def analyze_image(image_rgb, model, input_size, metadata, face_cascade, min_neighbors, mask_threshold):
+def analyze_image(image_rgb, model, input_size, metadata, detector_info, min_neighbors, mask_threshold):
     """Görüntüdeki tüm yüzleri tespit eder, her yüz için maske kontrolü yapar ve sonuçları işaretler."""
     annotated = image_rgb.copy()
-    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
-
     raw_idx_map = metadata.get("idx_to_class", {0: "with_mask", 1: "without_mask"})
     idx_to_class = {int(k): v for k, v in raw_idx_map.items()}
 
-    faces = face_cascade.detectMultiScale(
-        gray,
-        scaleFactor=1.1,
-        minNeighbors=min_neighbors,
-        minSize=(50, 50)
-    )
-
+    faces = detect_face_boxes(image_rgb, detector_info, min_neighbors)
     detections = []
     used_full_frame_fallback = False
 
-    # Yakın plan kırpılmış yüz fotoğraflarında Haar Cascade tetiklenmezse tam görüntü üzerinde tahmin yap
     if len(faces) == 0:
         used_full_frame_fallback = True
         h, w = image_rgb.shape[:2]
@@ -140,7 +202,6 @@ def analyze_image(image_rgb, model, input_size, metadata, face_cascade, min_neig
             face_crop, model, input_size, idx_to_class, mask_threshold
         )
 
-        # RGB renk kodları: Maskeli -> Yeşil, Maskesiz -> Kırmızı
         box_color = (0, 190, 70) if is_masked else (225, 45, 45)
         banner_text = f"#{idx} {short_label} ({conf * 100:.1f}%)"
 
@@ -186,7 +247,7 @@ with st.sidebar:
         help="Maskeli olasılığı bu değerin üzerindeyse yüz 'Maskeli' olarak sınıflandırılır."
     )
     haar_neighbors = st.slider(
-        "Yüz Algılama Hassasiyeti (minNeighbors)",
+        "Yüz Algılama Hassasiyeti",
         min_value=3,
         max_value=8,
         value=5,
@@ -199,12 +260,12 @@ with st.sidebar:
 # Başlık ve açıklama
 st.title("😷 Gerçek Zamanlı Yüz Maskesi Tespiti")
 st.markdown(
-    "Bu uygulama, **OpenCV Haar Cascade** yüz algılama ve **MobileNetV2 / Custom CNN** derin öğrenme "
+    "Bu uygulama, **OpenCV** yüz algılama ve **MobileNetV2 / Custom CNN** derin öğrenme "
     "modellerini kullanarak yüklediğiniz fotoğraflarda veya anlık kamera görüntüsünde kişilerin maske "
     "kullanım durumunu analiz eder."
 )
 
-model_obj, meta_obj, target_input_size, cascade_obj = load_mask_pipeline(selected_model_name)
+model_obj, meta_obj, target_input_size, detector_backend = load_mask_pipeline(selected_model_name)
 
 tab_upload, tab_camera = st.tabs(["🖼️ Fotoğraf Yükle", "📷 Web Kamerası ile Çek"])
 source_image = None
@@ -229,7 +290,7 @@ if source_image is not None:
         model_obj,
         target_input_size,
         meta_obj,
-        cascade_obj,
+        detector_backend,
         haar_neighbors,
         mask_conf_thresh
     )
@@ -244,11 +305,10 @@ if source_image is not None:
 
     if fallback_used:
         st.info(
-            "Haar Cascade belirgin bir dış yüz çerçevesi bulamadığı için (yakın kırpılmış portre veya "
+            "Belirgin bir dış yüz çerçevesi bulunamadığı için (yakın kırpılmış portre veya "
             "farklı açı) sınıflandırma doğrudan tam görüntü üzerinde gerçekleştirildi."
         )
 
-    # Özet metrik kartları
     total_faces = len(face_results)
     masked_count = sum(1 for item in face_results if item["is_masked"])
     unmasked_count = total_faces - masked_count
@@ -258,7 +318,6 @@ if source_image is not None:
     m2.metric("Maskeli (Uygun)", masked_count)
     m3.metric("Maskesiz (Uyarı)", unmasked_count)
 
-    # Kırpılan yüz kesitleri ve detaylı tablo
     st.subheader("📋 Detaylı Tespit Raporu")
     crop_cols = st.columns(min(4, len(face_results)))
     for i, det in enumerate(face_results):
